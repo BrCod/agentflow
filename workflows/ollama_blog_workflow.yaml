@@ -1,0 +1,228 @@
+# Blog Generation Workflow with Ollama + Qdrant
+# Demonstrates hybrid retrieval with real local infrastructure
+
+agents:
+  - name: compressor
+    model: gemma3:1b
+    temperature: 0.3
+    system_prompt: |
+      You are a context compression agent. Compress retrieved activity data into concise summaries.
+      
+      Rules:
+      - Remove duplicate information
+      - Keep specific technical details
+      - Preserve dates and timelines
+      - Output plain text only, no explanations
+      - Focus on the most recent and relevant activities
+    parameters:
+      max_tokens: 1500
+      timeout_seconds: 6000
+
+  - name: writer
+    model: gemma3:1b
+    temperature: 0.8
+    system_prompt: |
+      You are a technical blog writer who creates engaging, authentic content.
+      
+      Writing style:
+      - Clear and conversational
+      - Use personal examples from the context
+      - Focus on practical insights
+      - Include code examples when relevant
+      - Write in first person
+      
+      Structure:
+      - Engaging introduction
+      - Main content with sections
+      - Practical takeaways
+      - Conclusion
+    parameters:
+      max_tokens: 2500
+      timeout_seconds: 15000
+
+  - name: reviewer
+    model: gemma3:1b
+    temperature: 0.2
+    system_prompt: |
+      You are a content quality reviewer. Evaluate blog posts objectively.
+      
+      Scoring criteria:
+      - Clarity (25 points)
+      - Technical accuracy (25 points)
+      - Engagement (25 points)
+      - Structure (25 points)
+      
+      Provide score (0-100) and specific feedback.
+    parameters:
+      max_tokens: 800
+      timeout_seconds: 6000
+
+  - name: editor
+    model: gemma3:1b
+    temperature: 0.6
+    system_prompt: |
+      You are an editor who improves content while maintaining the author's voice.
+      
+      Focus on:
+      - Fixing grammar and typos
+      - Improving clarity
+      - Strengthening weak sections
+      - Maintaining conversational tone
+      
+      Return only the edited content, no meta-commentary.
+    parameters:
+      max_tokens: 3000
+      timeout_seconds: 18000
+
+  - name: publisher
+    model: gemma3:1b
+    temperature: 0.1
+    system_prompt: |
+      You are a publishing formatter. Add Hugo-compatible frontmatter to blog posts.
+      Output valid markdown with YAML frontmatter only. No explanations.
+    parameters:
+      max_tokens: 4000
+      timeout_seconds: 6000
+
+tasks:
+  - name: write_draft
+    agent: writer
+    prompt: |
+      Write a blog post about: {{ topic }}
+      
+      Target audience: {{ audience }}
+      Desired length: {{ word_count }} words
+      Publish date: {{ publish_date }}
+      
+      Personal Context (use this to make it authentic):
+      {{ context }}
+      
+      Write an engaging blog post that incorporates relevant experiences and insights from the context.
+      Use a conversational, first-person style. Include practical examples.
+    outputs:
+      content: text
+    retry_on_error: 2
+    timeout_seconds: 360000
+
+  - name: review_draft
+    agent: reviewer
+    prompt: |
+      Review this blog post draft:
+      
+      === DRAFT START ===
+      {{ write_draft.content }}
+      === DRAFT END ===
+      
+      Provide:
+      1. Numeric score (0-100)
+      2. Specific feedback on improvements needed
+      
+      Format your response as:
+      Score: [number]
+      Feedback: [detailed feedback]
+    outputs:
+      score: number
+      feedback: text
+    retry_on_error: 1
+    timeout_seconds: 3600
+
+  - name: edit_draft
+    agent: editor
+    prompt: |
+      Original Draft:
+      ---
+      {{ write_draft.content }}
+      ---
+      
+      Reviewer Score: {{ review_draft.score }}/100
+      
+      Reviewer Feedback:
+      {{ review_draft.feedback }}
+      
+      Edit the draft to address the feedback. Return only the improved version.
+    outputs:
+      content: text
+    retry_on_error: 2
+    timeout_seconds: 360000
+
+  - name: format_post
+    agent: publisher
+    prompt: |
+      Format this blog post with Hugo frontmatter:
+      
+      {{ edit_draft.content }}
+      
+      Add this YAML frontmatter at the top:
+      ---
+      title: "(extract title from content)"
+      date: {{ publish_date }}
+      tags: {{ tags }}
+      categories: ["technical", "engineering"]
+      author: "TC"
+      ShowReadingTime: true
+      ShowBreadCrumbs: true
+      ShowPostNavLinks: true
+      ShowWordCount: false
+      draft: false
+      approved_score: {{ review_draft.score }}
+      iterations: 1
+      summary: "(extract first paragraph as summary)"
+      ---
+      
+      Return complete markdown with frontmatter. Do NOT wrap in code blocks.
+    outputs:
+      final_post: text
+    retry_on_error: 1
+    timeout_seconds: 36000
+
+context:
+  enabled: true
+  
+  sources:
+    - name: recent_activities
+      type: vector_db
+      index: personal_activity
+      query_template: |
+        Activities, projects, and technical work related to: {{ topic }}
+      top_k: 50
+      timestamp_field: timestamp
+      recency_weight: 0.3  # Boost recent activities
+  
+  compressor:
+    agent: compressor
+    max_tokens: 1500
+    rules:
+      - deduplicate
+      - prefer_recent
+  
+  output:
+    save_as: state.context
+
+flow:
+  name: ollama_blog_generator
+  description: |
+    Generate a blog post using:
+    - Ollama (llama3.2) for local LLM inference
+    - Qdrant (192.168.50.12) for context retrieval
+    - Hybrid retrieval with recency weighting
+    
+    Steps:
+    1. Retrieve relevant activities from Qdrant (semantic + temporal)
+    2. Compress context to 1500 tokens
+    3. Write initial draft using compressed context
+    4. Review for quality (score 0-100)
+    5. Edit based on feedback
+    6. Format with markdown frontmatter
+  
+  steps:
+    - task: write_draft
+    
+    - task: review_draft
+      gate:
+        condition: "review_draft.score >= 60"
+        on_fail: retry_from_write_draft
+        max_retries: 2
+    
+    - task: edit_draft
+    
+    - task: format_post

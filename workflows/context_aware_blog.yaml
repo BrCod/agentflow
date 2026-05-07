@@ -1,0 +1,155 @@
+# Example workflow demonstrating the Knowledge & Context Plane
+# This shows how to retrieve personal activity data, compress it, and use it in a blog post
+
+agents:
+  - name: compressor
+    model: gpt-4o-mini
+    temperature: 0.3
+    system_prompt: |
+      You are a context compression and sanitization agent.
+      
+      Rules:
+      - You never invent information
+      - You never change meaning
+      - You remove secrets, tokens, IPs, usernames, emails
+      - You generalize file paths and hostnames
+      - You preserve command intent, not exact values
+      - You deduplicate repeated information
+      - You prefer recent information
+      - You output plain text only
+      - You do not explain your actions
+    parameters:
+      max_tokens: 2000
+      timeout_seconds: 30
+
+  - name: writer
+    model: gpt-4o-mini
+    temperature: 0.9
+    system_prompt: |
+      You are a creative technical writer who creates engaging blog posts.
+      Use the provided context about personal activities to make the content authentic and specific.
+    parameters:
+      max_tokens: 2000
+      timeout_seconds: 60
+
+  - name: reviewer
+    model: gpt-4o-mini
+    temperature: 0.2
+    system_prompt: |
+      You are a quality reviewer. Score content on a scale of 0-100.
+      Provide a numeric score and brief feedback.
+    parameters:
+      max_tokens: 500
+      timeout_seconds: 30
+
+  - name: editor
+    model: gpt-4o-mini
+    temperature: 0.7
+    system_prompt: |
+      You are an editor who improves content based on reviewer feedback.
+      Maintain the author's voice while addressing specific issues.
+    parameters:
+      max_tokens: 2000
+      timeout_seconds: 60
+
+tasks:
+  - name: write_draft
+    agent: writer
+    prompt: |
+      Topic: {{ topic }}
+      Target Audience: {{ audience }}
+      Word Count: {{ word_count }} words
+      
+      Personal Context (use this to make the content authentic):
+      {{ context }}
+      
+      Write an engaging, authentic blog post that weaves in relevant personal experiences from the context.
+      Make it conversational and relatable.
+    outputs:
+      content: text
+    retry_on_error: 2
+    timeout_seconds: 60
+
+  - name: review_draft
+    agent: reviewer
+    prompt: |
+      Review this blog post draft:
+      
+      {{ write_draft.content }}
+      
+      Provide:
+      1. A numeric score (0-100)
+      2. Brief feedback on what needs improvement
+      
+      Format: Score: [number]\nFeedback: [text]
+    outputs:
+      score: number
+      feedback: text
+    retry_on_error: 1
+    timeout_seconds: 30
+
+  - name: edit_draft
+    agent: editor
+    prompt: |
+      Original Draft:
+      {{ write_draft.content }}
+      
+      Reviewer Score: {{ review_draft.score }}
+      Reviewer Feedback: {{ review_draft.feedback }}
+      
+      Edit the draft to address the feedback while maintaining the author's voice.
+    outputs:
+      content: text
+    retry_on_error: 2
+    timeout_seconds: 60
+
+context:
+  enabled: true
+  
+  sources:
+    - name: daily_activity
+      type: vector_db
+      index: personal_activity
+      query_template: |
+        Daily activities, projects, and learnings related to: {{ topic }}
+      top_k: 50
+    
+    - name: past_blogs
+      type: vector_db
+      index: blog_archive
+      query_template: |
+        Previous blog posts about {{ topic }}
+      top_k: 10
+  
+  compressor:
+    agent: compressor
+    max_tokens: 2000
+    rules:
+      - remove_sensitive_info
+      - remove_secrets
+      - deduplicate
+      - preserve_command_intent
+      - prefer_recent
+  
+  output:
+    save_as: state.context
+
+flow:
+  name: context_aware_blog_pipeline
+  description: |
+    Demonstrates the Knowledge & Context Plane:
+    1. Retrieves personal activity data from vector DB
+    2. Compresses and sanitizes it using compressor agent
+    3. Passes frozen context to blog writing agent
+    4. Reviews and edits until quality threshold is met
+  
+  steps:
+    - task: write_draft
+    
+    - task: review_draft
+      gate:
+        condition: review_draft.score < 75
+        passes:
+          - task: edit_draft
+          - task: review_draft
+        fails: []

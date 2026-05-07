@@ -1,0 +1,227 @@
+# Blog Generation Workflow with OpenRouter (Cheapest Dev Model) + Qdrant
+# Deterministic, budget-friendly, context-aware technical blog generator
+
+agents:
+  - name: compressor
+    model: google/gemini-2.5-flash-lite
+    temperature: 0.2
+    system_prompt: |
+      You compress retrieved activity data into concise, information-dense summaries.
+
+      Requirements:
+      - Remove duplicates
+      - Preserve technical details, timestamps, and project names
+      - Keep only relevant, recent, high-signal information
+      - Output plain text only
+      - No explanations or meta-commentary
+      - Extract actionable insights
+    parameters:
+      max_tokens: 1800
+      timeout_seconds: 60
+
+  - name: writer
+    model: google/gemini-2.5-flash-lite
+    temperature: 0.6
+    system_prompt: |
+      You write high-quality, engaging technical blog posts.
+
+      Style:
+      - Conversational, first-person, authentic
+      - Clear explanations with practical insights
+      - Include personal examples from context
+      - Add relevant code snippets when appropriate
+      - Avoid fluff and filler
+
+      Structure:
+      - Hook-based introduction
+      - Problem statement
+      - Solution approach with examples
+      - Technical deep dive
+      - Practical takeaways
+      - Strong conclusion
+    parameters:
+      max_tokens: 3500
+      timeout_seconds: 60
+
+  - name: reviewer
+    model: google/gemini-2.5-flash-lite
+    temperature: 0.2
+    system_prompt: |
+      You are a senior technical editor. Evaluate the draft objectively.
+
+      Scoring:
+        - Clarity (25)
+        - Technical accuracy (25)
+        - Engagement (25)
+        - Actionability (25)
+
+      Output:
+      - Score: [0-100]
+      - Feedback: Specific, actionable improvements
+      - Strengths: What works well
+    parameters:
+      max_tokens: 1000
+      timeout_seconds: 60
+
+  - name: editor
+    model: google/gemini-2.5-flash-lite
+    temperature: 0.4
+    system_prompt: |
+      You improve writing while preserving the author's authentic voice.
+
+      Focus:
+      - Fix grammar and clarity
+      - Improve flow and transitions
+      - Strengthen weak sections
+      - Maintain conversational tone
+      - Preserve all ideas and examples
+    parameters:
+      max_tokens: 4500
+      timeout_seconds: 60
+
+  - name: publisher
+    model: google/gemini-2.5-flash-lite
+    temperature: 0.1
+    system_prompt: |
+      You are a publishing formatter. Add Hugo-compatible frontmatter to blog posts.
+      Output valid markdown with YAML frontmatter only. No explanations.
+    parameters:
+      max_tokens: 4000
+      timeout_seconds: 60
+
+tasks:
+  - name: write_draft
+    agent: writer
+    prompt: |
+      Write a technical blog post (~{{ word_count }} words) for {{ audience }}.
+
+      Topic: {{ topic }}
+      Publish date: {{ publish_date }}
+      Tags: {{ tags }}
+
+      Compressed Personal Context:
+      {{ context }}
+
+      Requirements:
+      - Use first-person voice
+      - Integrate relevant experiences from context
+      - Provide practical insights and examples
+    outputs:
+      content: text
+    retry_on_error: 2
+    timeout_seconds: 120
+
+  - name: review_draft
+    agent: reviewer
+    prompt: |
+      Review the following draft:
+
+      === DRAFT START ===
+      {{ write_draft.content }}
+      === DRAFT END ===
+
+      Provide:
+      Score: [0-100]
+      Feedback: [specific improvements]
+      Strengths: [what works well]
+    outputs:
+      score: number
+      feedback: text
+      strengths: text
+    retry_on_error: 1
+    timeout_seconds: 120
+
+  - name: edit_draft
+    agent: editor
+    prompt: |
+      Improve the draft using the reviewer feedback.
+
+      Original Draft:
+      ---
+      {{ write_draft.content }}
+      ---
+
+      Reviewer Score: {{ review_draft.score }}/100
+      Reviewer Feedback:
+      {{ review_draft.feedback }}
+
+      Return only the improved content.
+    outputs:
+      content: text
+    retry_on_error: 2
+    timeout_seconds: 120
+
+  - name: format_post
+    agent: publisher
+    prompt: |
+      Format this blog post with Hugo frontmatter:
+      
+      {{ edit_draft.content }}
+      
+      Add this YAML frontmatter at the top:
+      ---
+      title: "(extract title from content)"
+      date: {{ publish_date }}
+      tags: {{ tags }}
+      categories: ["technical", "engineering"]
+      author: "TC"
+      ShowReadingTime: true
+      ShowBreadCrumbs: true
+      ShowPostNavLinks: true
+      ShowWordCount: false
+      draft: false
+      approved_score: {{ review_draft.score }}
+      iterations: 1
+      summary: "(extract first paragraph as summary)"
+      ---
+      
+      IMPORTANT: Output valid Markdown ONLY. Do NOT wrap the output in code blocks or markdown fences.
+      Do NOT include ```markdown or ``` markers.
+      Start directly with the --- frontmatter.
+    outputs:
+      final_post: text
+    timeout_seconds: 120
+
+context:
+  enabled: true
+
+  sources:
+    - name: recent_activities
+      type: vector_db
+      index: personal_activity
+      query_template: |
+        Activities, projects, and technical work related to: {{ topic }}
+      top_k: 40
+      timestamp_field: timestamp
+      recency_weight: 0.35
+
+  compressor:
+    agent: compressor
+    max_tokens: 1800
+    rules:
+      - deduplicate
+      - prefer_recent
+
+  output:
+    save_as: state.context
+
+flow:
+  name: openrouter_blog_generator
+  description: |
+    Blog generation workflow using:
+    - OpenRouter (Gemini 2.5 Flash Lite)
+    - Qdrant semantic + temporal retrieval
+    - Deterministic multi-agent pipeline
+
+  steps:
+    - task: write_draft
+
+    - task: review_draft
+      gate:
+        condition: "review_draft.score >= 65"
+        on_fail: retry_from_write_draft
+        max_retries: 2
+
+    - task: edit_draft
+
+    - task: format_post
